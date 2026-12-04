@@ -36,6 +36,7 @@ SOFTWARE.
 #include "basecall.h"
 #include "misc.h"
 #include "error.h"
+#include <openfish/trace.h>
 
 #ifdef USE_GPU
 #include <c10/core/DeviceGuard.h>
@@ -192,10 +193,12 @@ static void call_chunks(
     auto input = runner->input_tensor.to(runner->tensor_opts.device());
 
     ts->time_infer -= realtime();
+    TRACE_PUSH("infer");
     auto scores = runner->module->forward(input);
 #ifdef USE_GPU
     if (runner->device != "cpu") torch::cuda::synchronize(runner->device_idx);
 #endif
+    TRACE_POP();
     ts->time_infer += realtime();
 
     auto scores_TNC = scores;
@@ -218,6 +221,7 @@ static void call_chunks(
     LOG_DEBUG("%s", "decoding scores");
 
     ts->time_decode -= realtime();
+    TRACE_PUSH("decode");
     if (runner->device == "cpu") {
         openfish_decode_cpu(T, N, C, nthreads, scores_TNC.data_ptr(), state_len, &core->decoder_opts, &moves, &sequence, &qstring);
     } else {
@@ -265,6 +269,7 @@ static void call_chunks(
             exit(EXIT_FAILURE);
         }
     }
+    TRACE_POP();
     ts->time_decode += realtime();
 
     LOG_DEBUG("%s", "done writing to chunks");

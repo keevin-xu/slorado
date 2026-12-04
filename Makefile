@@ -95,6 +95,16 @@ ifdef npu
 	LDFLAGS += -lxrt_coreutil
 endif
 
+# Timeline markers for the custom profiler (openfish/include/openfish/trace.h, npu-adapting/profiler-plan.md):
+# make rocm=1 npu=1 trace=1. roctx ranges that rocprofv3 --marker-trace records; without trace=1 they compile away.
+ifdef trace
+ifndef rocm
+$(error trace=1 needs rocm=1)
+endif
+	CPPFLAGS += -DOPENFISH_TRACE=1
+	LDFLAGS += -L$(ROCM_LIB) -lrocprofiler-sdk-roctx
+endif
+
 .PHONY: clean distclean test
 
 #include ""
@@ -155,7 +165,7 @@ $(BUILD_DIR)/toml.o: thirdparty/tomlc99/toml.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(DEPFLAGS) $< -c -o $@
 
 openfish/lib/libopenfish.a:
-	$(MAKE) -C openfish cuda=$(cuda) rocm=$(rocm) npu=$(npu) ROCM_ROOT=$(ROCM_ROOT) ROCM_ARCH="$(ROCM_ARCH)" CUDA_ROOT=$(CUDA_ROOT) CUDA_ARCH="$(CUDA_ARCH)" lib/libopenfish.a
+	$(MAKE) -C openfish cuda=$(cuda) rocm=$(rocm) npu=$(npu) trace=$(trace) ROCM_ROOT=$(ROCM_ROOT) ROCM_ARCH="$(ROCM_ARCH)" CUDA_ROOT=$(CUDA_ROOT) CUDA_ARCH="$(CUDA_ARCH)" lib/libopenfish.a
 
 slow5lib/lib/libslow5.a:
 	$(MAKE) -C slow5lib zstd=$(zstd) no_simd=$(no_simd) zstd_local=$(zstd_local) lib/libslow5.a
