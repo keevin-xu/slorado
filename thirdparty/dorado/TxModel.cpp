@@ -16,8 +16,32 @@
 #include <mutex>
 #include <string>
 
+#include <openfish/trace.h>
+
 using namespace torch::nn;
 using Slice = torch::indexing::Slice;
+
+#ifdef OPENFISH_TRACE
+// Profiler range names (make trace=1; npu-adapting/profiler-plan.md), one stable string each:
+// "op:<op>" for an op call and "layer:<i>" for encoder layer i.
+static const char *op_trace_name(const char *op) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::string> names;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = names.find(op);
+    if (it == names.end()) it = names.emplace(op, std::string("op:") + op).first;
+    return it->second.c_str();
+}
+
+static const char *layer_trace_name(size_t i) {
+    static std::mutex mutex;
+    static std::unordered_map<size_t, std::string> names;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = names.find(i);
+    if (it == names.end()) it = names.emplace(i, "layer:" + std::to_string(i)).first;
+    return it->second.c_str();
+}
+#endif
 
 #ifdef OPENFISH_DUMP
 // Debug-only tensor dump for validating NPU kernels against this CPU path
@@ -208,6 +232,7 @@ bool npu_gemm_out_f32() {
 // fp32. on_device: returned in iGPU memory for a zero-copy consumer, else as a host tensor (same values either way);
 // the NPU axpy itself runs zero-copy when "residual" is in OPENFISH_NPU_ZEROCOPY.
 static torch::Tensor deepnorm_residual_bf16(const torch::Tensor &in, const torch::Tensor &x, float alpha, bool on_device) {
+    TRACE_SCOPE("op:residual");
     if (openfish_npu_op_enabled("residual")) {
         if (!in.device().is_cpu() && openfish_npu_zerocopy_enabled("residual")) {
             const auto xb = x.to(torch::kBFloat16).contiguous();
@@ -243,6 +268,7 @@ static const torch::Tensor &rope_lut_host(const torch::Tensor &cos_buf, const to
 
 // at::linear, or the openfish NPU GEMM when op is listed in OPENFISH_NPU_OPS (bias added after the NPU call).
 static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, const torch::Tensor &weight, const torch::Tensor &bias) {
+    TRACE_SCOPE(op_trace_name(op));  // on the iGPU too, when op is not on the NPU
     if (!openfish_npu_op_enabled(op)) {
         return at::linear(x, weight, bias);
     }
@@ -351,6 +377,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     dump_tensor("ff_fc2_weight", fc2->weight, false);
     dump_tensor("ff_fc1_out", t);
 #endif
+    TRACE_PUSH("op:silu_mul");
 #ifdef USE_GPU
 #ifdef HAVE_NPU
     if (openfish_npu_op_enabled("silu_mul")) {
@@ -377,6 +404,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     const auto &gate = chunks[1];
     t = functional::silu(gate).mul_(y);
 #endif
+    TRACE_POP();
 #ifdef OPENFISH_DUMP
     dump_tensor("ff_silu_mul_out", t);
 #endif
@@ -414,6 +442,7 @@ RotaryEmbeddingImpl::RotaryEmbeddingImpl(
 };
 
 torch::Tensor RotaryEmbeddingImpl::forward(torch::Tensor &qkv) {
+    TRACE_SCOPE("op:rope");
     assert_forward_dims(qkv);
     const int batch_size = qkv.size(0);
     const int seqlen = qkv.size(1);
@@ -597,6 +626,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     double a, b;
     
     a = realtime();
+    TRACE_PUSH("sub:wqkv");
     torch::Tensor qkv;
     bool qkv_rotated = false;
 #ifdef HAVE_NPU
@@ -612,6 +642,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     qkv = at::linear(x, wqkv->weight, wqkv->bias).view({N, T, 3, nhead, head_dim});
 #endif
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_mm += b-a;
 #ifdef OPENFISH_DUMP
@@ -624,6 +655,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
 #endif
 
     a = realtime();
+    TRACE_PUSH("sub:rotary_emb");
     if (!qkv_rotated) {
         qkv = rotary_emb(qkv);
     }
@@ -631,10 +663,12 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     dump_tensor("attn_qkv_rotary_out", qkv);
 #endif
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_rotary_emb += b-a;
 
     a = realtime();
+    TRACE_PUSH("sub:sdp_attn");
     const auto win_upper = std::get<0>(attn_window);
     const auto win_lower = std::get<1>(attn_window);
 
@@ -693,6 +727,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     }
 
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_sdp_attn += b-a;
 #ifdef OPENFISH_DUMP
@@ -703,6 +738,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
 #endif
 
     a = realtime();
+    TRACE_PUSH("sub:out_proj");
 #ifdef HAVE_NPU
     x = linear_maybe_npu("out_proj", attn_output_ntc, out_proj->weight, out_proj->bias);
 #else
@@ -712,6 +748,7 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     dump_tensor("attn_out_proj_out", x);
 #endif
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_out_proj += b-a;
 
@@ -735,6 +772,7 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     double a, b;
 
     auto run_norm = [&](RMSNorm &norm, const torch::Tensor &in, at::Tensor &weight) {
+        TRACE_SCOPE("op:rmsnorm");
 #ifdef HAVE_NPU
         if (openfish_npu_op_enabled("rmsnorm")) {
             // deepnorm: RMSNorm(in + x * alpha) * weight; residual folded here, norm on the NPU
@@ -810,8 +848,10 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
 #endif
 
     a = realtime();
+    TRACE_PUSH("stage:self_attn");
     attn = self_attn(x);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_self_attn += b-a;
 
@@ -820,17 +860,21 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     dump_tensor("norm1_residual", x);
 #endif
     a = realtime();
+    TRACE_PUSH("stage:norm1");
     run_norm(norm1, attn, norm1->weight);
 #ifdef OPENFISH_DUMP
     dump_tensor("norm1_out", x);
 #endif
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_norm1 += b-a;
 
     a = realtime();
+    TRACE_PUSH("stage:ff");
     f = ff(x);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_ff += b-a;
 
@@ -839,10 +883,12 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     dump_tensor("norm2_residual", x);
 #endif
     a = realtime();
+    TRACE_PUSH("stage:norm2");
 #ifdef HAVE_NPU
     if (next_layer && openfish_npu_op_enabled("rms_qkv_rope") && !is_host_f32(f)) {
         // norm2 of this layer + wqkv and RoPE of the next layer in one NPU call (mlir-air rms_gemms_rope_multi);
         // the next layer's attention picks up pending_qkv instead of running its own wqkv + RoPE.
+        TRACE_SCOPE("op:rms_qkv_rope");
         auto &nattn = next_layer->self_attn;
         TORCH_CHECK(!nattn->wqkv->bias.defined(), "rms_qkv_rope: wqkv bias not supported");
         const float alpha = deepnorm_alpha.flatten()[0].item<float>();
@@ -874,6 +920,7 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     dump_tensor("norm2_out", x);
 #endif
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_norm2 += b-a;
 
@@ -910,7 +957,17 @@ TxEncoderStackImpl::TxEncoderStackImpl(const TxEncoderParams &params, const torc
 };
 
 torch::Tensor TxEncoderStackImpl::forward(const torch::Tensor &x) {
+#ifdef OPENFISH_TRACE
+    // same as stack->forward(x), one "layer:<i>" profiler range per encoder layer
+    torch::Tensor h = x;
+    for (size_t i = 0; i < stack->size(); ++i) {
+        TRACE_SCOPE(layer_trace_name(i));
+        h = stack->ptr<TxEncoderImpl>(i)->forward(h);
+    }
+    return h;
+#else
     return stack->forward(x);
+#endif
 }
 
 LinearUpsampleImpl::LinearUpsampleImpl(const EncoderUpsampleParams &params) : scale_factor(params.scale_factor) {
@@ -960,14 +1017,18 @@ torch::Tensor TxModelImpl::forward(const torch::Tensor &x) {
     double a, b;
 
     a = realtime();
+    TRACE_PUSH("part:conv_stack");
     h = convs->forward(x);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_conv_stack += b-a;
-    
+
     a = realtime();
+    TRACE_PUSH("part:tx_encoder");
     h = tx_encoder(h);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_tx_encoder += b-a;
 
@@ -982,8 +1043,10 @@ torch::Tensor TxModelImpl::forward(const torch::Tensor &x) {
 #endif
 
     a = realtime();
+    TRACE_PUSH("part:tx_decoder");
     h = tx_decoder(h);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_tx_decoder += b-a;
 
@@ -994,8 +1057,10 @@ torch::Tensor TxModelImpl::forward(const torch::Tensor &x) {
 #endif
 
     a = realtime();
+    TRACE_PUSH("part:crf");
     h = crf(h);
     if (!x.device().is_cpu()) torch::cuda::synchronize(x.device().index());
+    TRACE_POP();
     b = realtime();
     model_stats->time_crf += b-a;
 

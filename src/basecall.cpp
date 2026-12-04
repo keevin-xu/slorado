@@ -193,7 +193,7 @@ static void call_chunks(
     auto input = runner->input_tensor.to(runner->tensor_opts.device());
 
     ts->time_infer -= realtime();
-    TRACE_PUSH("infer");
+    TRACE_PUSH("call:infer");
     auto scores = runner->module->forward(input);
 #ifdef USE_GPU
     if (runner->device != "cpu") torch::cuda::synchronize(runner->device_idx);
@@ -221,7 +221,7 @@ static void call_chunks(
     LOG_DEBUG("%s", "decoding scores");
 
     ts->time_decode -= realtime();
-    TRACE_PUSH("decode");
+    TRACE_PUSH("call:decode");
     if (runner->device == "cpu") {
         openfish_decode_cpu(T, N, C, nthreads, scores_TNC.data_ptr(), state_len, &core->decoder_opts, &moves, &sequence, &qstring);
     } else {

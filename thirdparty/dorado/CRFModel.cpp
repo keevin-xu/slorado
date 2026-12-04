@@ -6,6 +6,8 @@
 #include "misc.h"
 #include "tensor_chunk_utils.h"
 
+#include <openfish/trace.h>
+
 #if defined(USE_GPU) || defined(HAVE_NPU)
 #include <openfish/openfish.h>
 #endif
@@ -129,13 +131,16 @@ ConvStackImpl::ConvStackImpl(const std::vector<ConvParams> &layer_params) {
 torch::Tensor ConvStackImpl::forward(torch::Tensor x) {
     // Input x is [N, C_in, T_in], contiguity optional
     for (auto &layer : layers) {
+        TRACE_PUSH("op:conv");
 #ifdef HAVE_NPU
         if (openfish_npu_op_enabled("conv")) {
             x = conv1d_npu(layer.conv, x, layer.params.winlen, layer.params.stride);
         } else
 #endif
         x = layer.conv(x);
+        TRACE_POP();
         if (layer.params.activation == Activation::SWISH || layer.params.activation == Activation::SWISH_CLAMP) {
+            TRACE_PUSH("op:swish");
 #ifdef HAVE_NPU
             if (openfish_npu_op_enabled("swish") && !(x.device().is_cpu() && x.scalar_type() == torch::kFloat32)) {
                 x = silu_npu(x);
@@ -145,6 +150,7 @@ torch::Tensor ConvStackImpl::forward(torch::Tensor x) {
             if (layer.params.activation == Activation::SWISH_CLAMP) {
                 x.clamp_(c10::nullopt, 3.5f);
             }
+            TRACE_POP();
         } else if (layer.params.activation == Activation::TANH) {
             x.tanh_();
         } else {
