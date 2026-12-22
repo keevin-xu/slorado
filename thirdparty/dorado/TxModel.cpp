@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <mutex>
 #include <string>
+#include <cctype>
 
 #include <openfish/trace.h>
 
@@ -219,13 +220,21 @@ static const float *host_weight_f32(const torch::Tensor &w) {
 }
 
 // OPENFISH_NPU_GEMM_OUT=f32: NPU GEMMs return the fp32 accumulator (needed with the f32-out GEMM ELFs,
-// kernels/gemm_f32out); default bf16 (the fused-cast ELF's bf16 output).
-bool npu_gemm_out_f32() {
-    static const bool f32 = [] {
-        const char *e = std::getenv("OPENFISH_NPU_GEMM_OUT");
-        return e && std::string(e) == "f32";
-    }();
-    return f32;
+// kernels/gemm_f32out); default bf16 (the fused-cast and bfp16w ELFs' bf16 output). OPENFISH_NPU_GEMM_OUT_<OP> (op
+// upper-cased, e.g. _CONV) overrides it for one op, to match a per-op artifact folder (OPENFISH_NPU_GEMM_ARTIFACTS_<OP>).
+bool npu_gemm_out_f32(const char *op) {
+    static std::mutex mutex;
+    static std::unordered_map<std::string, bool> cache;
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = cache.find(op);
+    if (it == cache.end()) {
+        std::string var = "OPENFISH_NPU_GEMM_OUT_";
+        for (const char *c = op; *c; ++c) var += (char)std::toupper((unsigned char)*c);
+        const char *e = std::getenv(var.c_str());
+        if (!e) e = std::getenv("OPENFISH_NPU_GEMM_OUT");
+        it = cache.emplace(op, e && std::string(e) == "f32").first;
+    }
+    return it->second;
 }
 
 // Deepnorm residual k = in + x * alpha in bf16: on the NPU (mlir-air axpy, op "residual") or folded on the GPU in
@@ -280,7 +289,7 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
         const int64_t out_dim = weight.size(0);
         sizes.back() = out_dim;
         torch::Tensor res;
-        if (npu_gemm_out_f32()) {
+        if (npu_gemm_out_f32(op)) {
             auto out = torch::empty(sizes, in.options().dtype(torch::kFloat32));
             openfish_linear_npu_dev_bf16_f32(op, bf16_ptr(in), out.data_ptr<float>(), host_weight_f32(weight),
                                              in.numel() / in_dim, in_dim, out_dim);
@@ -303,7 +312,7 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
         const int64_t out_dim = weight.size(0);
         sizes.back() = out_dim;
         torch::Tensor res;
-        if (npu_gemm_out_f32()) {
+        if (npu_gemm_out_f32(op)) {
             // fp32 accumulator back to the GPU, cast there (no bf16 rounding of the result)
             auto out = torch::empty(sizes, in.options().dtype(torch::kFloat32));
             openfish_linear_npu_bf16_f32(op, bf16_ptr(in), out.data_ptr<float>(), host_weight_f32(weight),
