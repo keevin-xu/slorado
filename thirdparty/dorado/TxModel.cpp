@@ -16,6 +16,7 @@
 #include <mutex>
 #include <string>
 #include <cctype>
+#include <cstdio>
 
 #include <openfish/trace.h>
 
@@ -237,6 +238,25 @@ bool npu_gemm_out_f32(const char *op) {
     return it->second;
 }
 
+// Chained NPU ops, step 1 (porting target C1): an NPU result that goes straight into another NPU op stays bf16, so the
+// consumer's cast to bf16 is a no-op; it is cast back to the model's dtype only where an iGPU op reads it. Zero-copy
+// (iGPU) path only. OPENFISH_NPU_KEEP_BF16=0 turns it off (a cast after every NPU op, as before).
+static bool npu_keep_bf16_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_KEEP_BF16");
+        const bool v = !(e && std::string(e) == "0");
+        fprintf(stderr, "[slorado] bf16 between consecutive NPU ops: %s\n", v ? "on" : "off (OPENFISH_NPU_KEEP_BF16=0)");
+        return v;
+    }();
+    return on;
+}
+
+// True when x is in iGPU memory and both `op` and its consumer `next` run on the NPU with zero-copy.
+static bool npu_keep_bf16(const torch::Tensor &x, const char *op, const char *next) {
+    return !x.device().is_cpu() && npu_keep_bf16_enabled() && openfish_npu_op_enabled(op) &&
+           openfish_npu_op_enabled(next) && openfish_npu_zerocopy_enabled(op) && openfish_npu_zerocopy_enabled(next);
+}
+
 // Deepnorm residual k = in + x * alpha in bf16: on the NPU (mlir-air axpy, op "residual") or folded on the GPU in
 // fp32. on_device: returned in iGPU memory for a zero-copy consumer, else as a host tensor (same values either way);
 // the NPU axpy itself runs zero-copy when "residual" is in OPENFISH_NPU_ZEROCOPY.
@@ -276,13 +296,17 @@ static const torch::Tensor &rope_lut_host(const torch::Tensor &cos_buf, const to
 }
 
 // at::linear, or the openfish NPU GEMM when op is listed in OPENFISH_NPU_OPS (bias added after the NPU call).
-static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, const torch::Tensor &weight, const torch::Tensor &bias) {
+// keep_bf16 (zero-copy path): return bf16 for an NPU consumer (npu_keep_bf16) instead of the model's dtype (the weight's).
+static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, const torch::Tensor &weight, const torch::Tensor &bias,
+                                      bool keep_bf16 = false) {
     TRACE_SCOPE(op_trace_name(op));  // on the iGPU too, when op is not on the NPU
     if (!openfish_npu_op_enabled(op)) {
         return at::linear(x, weight, bias);
     }
     if (!x.device().is_cpu() && openfish_npu_zerocopy_enabled(op)) {
         // zero-copy (OPENFISH_NPU_ZEROCOPY): the bf16 input and the NPU result stay in iGPU memory; same casts as below
+        // (x may already be bf16, from an NPU producer, which makes this cast a no-op)
+        const auto out_dtype = keep_bf16 ? torch::kBFloat16 : weight.scalar_type();
         const auto in = x.to(torch::kBFloat16).contiguous();
         auto sizes = in.sizes().vec();
         const int64_t in_dim = sizes.back();
@@ -293,12 +317,12 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
             auto out = torch::empty(sizes, in.options().dtype(torch::kFloat32));
             openfish_linear_npu_dev_bf16_f32(op, bf16_ptr(in), out.data_ptr<float>(), host_weight_f32(weight),
                                              in.numel() / in_dim, in_dim, out_dim);
-            res = out.to(x.scalar_type());
+            res = out.to(out_dtype);
         } else {
             auto out = torch::empty(sizes, in.options());
             openfish_linear_npu_dev_bf16(op, bf16_ptr(in), bf16_ptr(out), host_weight_f32(weight), in.numel() / in_dim,
                                          in_dim, out_dim);
-            res = out.to(x.scalar_type());
+            res = out.to(out_dtype);
         }
         if (bias.defined()) {
             res.add_(bias);
@@ -346,8 +370,9 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
     return out;
 }
 
-// openfish silu_mul on the NPU: t[..., 2K] = [y ‖ gate] -> [..., K].
-static torch::Tensor silu_mul_npu_tensor(const torch::Tensor &t) {
+// openfish silu_mul on the NPU: t[..., 2K] = [y ‖ gate] -> [..., K]. out_dtype (zero-copy path): bf16 for an NPU
+// consumer, else the model's dtype.
+static torch::Tensor silu_mul_npu_tensor(const torch::Tensor &t, torch::Dtype out_dtype) {
     if (!t.device().is_cpu() && openfish_npu_zerocopy_enabled("silu_mul")) {
         // zero-copy: cast and split [y | gate] on the iGPU; the NPU reads gate/up and writes out in iGPU memory
         const auto tb = t.to(torch::kBFloat16);
@@ -356,7 +381,7 @@ static torch::Tensor silu_mul_npu_tensor(const torch::Tensor &t) {
         const auto gate = tb.narrow(2, K, K).contiguous();
         auto out = torch::empty({t.size(0), t.size(1), K}, tb.options());
         openfish_silu_mul_npu_dev_bf16(bf16_ptr(gate), bf16_ptr(up), bf16_ptr(out), (uint64_t)out.numel());
-        return out.to(t.scalar_type());
+        return out.to(out_dtype);
     }
     if (!is_host_f32(t)) {
         const auto in = to_host_bf16(t);
@@ -376,7 +401,8 @@ static torch::Tensor silu_mul_npu_tensor(const torch::Tensor &t) {
 torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     torch::Tensor t;
 #ifdef HAVE_NPU
-    t = linear_maybe_npu("fc1", x, fc1->weight, fc1->bias);
+    // fc1 -> silu_mul -> fc2 (-> norm2) stay bf16 between NPU ops (npu_keep_bf16)
+    t = linear_maybe_npu("fc1", x, fc1->weight, fc1->bias, npu_keep_bf16(x, "fc1", "silu_mul"));
 #else
     t = at::linear(x, fc1->weight, fc1->bias);
 #endif
@@ -390,7 +416,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
 #ifdef USE_GPU
 #ifdef HAVE_NPU
     if (openfish_npu_op_enabled("silu_mul")) {
-        t = silu_mul_npu_tensor(t);
+        t = silu_mul_npu_tensor(t, npu_keep_bf16(t, "silu_mul", "fc2") ? torch::kBFloat16 : fc1->weight.scalar_type());
     } else
 #endif
     {
@@ -402,7 +428,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     }
 #elif defined HAVE_NPU
     if (openfish_npu_op_enabled("silu_mul")) {
-        t = silu_mul_npu_tensor(t);
+        t = silu_mul_npu_tensor(t, fc1->weight.scalar_type());
     } else {
         const auto chunks = t.chunk(2, -1);
         t = functional::silu(chunks[1]).mul_(chunks[0]);
@@ -418,7 +444,9 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     dump_tensor("ff_silu_mul_out", t);
 #endif
 #ifdef HAVE_NPU
-    torch::Tensor fc2_out = linear_maybe_npu("fc2", t, fc2->weight, fc2->bias);
+    // norm2 consumes fc2's output on the NPU only via rmsnorm (or the fused rms_qkv_rope, which needs rmsnorm for the
+    // last layer anyway)
+    torch::Tensor fc2_out = linear_maybe_npu("fc2", t, fc2->weight, fc2->bias, npu_keep_bf16(t, "fc2", "rmsnorm"));
 #else
     torch::Tensor fc2_out = at::linear(t, fc2->weight, fc2->bias);
 #endif
@@ -749,7 +777,9 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
     a = realtime();
     TRACE_PUSH("sub:out_proj");
 #ifdef HAVE_NPU
-    x = linear_maybe_npu("out_proj", attn_output_ntc, out_proj->weight, out_proj->bias);
+    // out_proj -> norm1 stay bf16 between NPU ops (npu_keep_bf16); norm1's output returns to the model's dtype
+    x = linear_maybe_npu("out_proj", attn_output_ntc, out_proj->weight, out_proj->bias,
+                         npu_keep_bf16(attn_output_ntc, "out_proj", "rmsnorm"));
 #else
     x = at::linear(attn_output_ntc, out_proj->weight, out_proj->bias);
 #endif
@@ -795,12 +825,12 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
                     // zero-copy: kb and ob are iGPU memory
                     openfish_rmsnorm_npu_dev_bf16(bf16_ptr(kb), host_weight_f32(weight), bf16_ptr(ob),
                                                   kb.numel() / kb.size(-1), kb.size(-1));
-                    x = ob.to(in.scalar_type());
+                    x = ob.to(x.scalar_type());  // the model's dtype: x is the residual, in may be bf16 (npu_keep_bf16)
                     return;
                 }
                 openfish_rmsnorm_npu_bf16(bf16_ptr(kb), host_weight_f32(weight), bf16_ptr(ob), kb.numel() / kb.size(-1),
                                           kb.size(-1));
-                x = from_host_bf16(ob, in);
+                x = from_host_bf16(ob, x);
                 return;
             }
             const auto k = to_host_f32(in) + to_host_f32(x) * alpha;
@@ -913,14 +943,16 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
             openfish_rms_qkv_rope_npu_dev_bf16(bf16_ptr(kb), host_weight_f32(norm2->weight),
                                                host_weight_f32(nattn->wqkv->weight), lut.data_ptr<float>(), bf16_ptr(normed),
                                                bf16_ptr(q), bf16_ptr(k), bf16_ptr(v), N * T, T);
-            x = normed.to(f.scalar_type());
-            nattn->pending_qkv = torch::cat({q, k, v}, -1).to(f.scalar_type()).view({N, T, 3, H, D});
+            const auto model_dtype = x.scalar_type();  // the residual's; f may be bf16 (npu_keep_bf16)
+            x = normed.to(model_dtype);
+            nattn->pending_qkv = torch::cat({q, k, v}, -1).to(model_dtype).view({N, T, 3, H, D});
         } else {
             auto qkv = torch::empty({N, T, 3 * C}, kb.options());
             openfish_rms_qkv_rope_npu_bf16(bf16_ptr(kb), host_weight_f32(norm2->weight), host_weight_f32(nattn->wqkv->weight),
                                            lut.data_ptr<float>(), bf16_ptr(normed), bf16_ptr(qkv), N * T, T);
-            x = from_host_bf16(normed, f);
-            nattn->pending_qkv = from_host_bf16(qkv, f).view({N, T, 3, H, D});
+            const torch::Tensor residual = x;  // device and dtype of the model's activations
+            x = from_host_bf16(normed, residual);
+            nattn->pending_qkv = from_host_bf16(qkv, residual).view({N, T, 3, H, D});
         }
     } else
 #endif
@@ -988,7 +1020,9 @@ torch::Tensor LinearUpsampleImpl::forward(const torch::Tensor &x) {
     const int64_t T = x.size(1);
     const int64_t C = x.size(2);
 #ifdef HAVE_NPU
-    torch::Tensor out = linear_maybe_npu("upsample", x, linear->weight, linear->bias).reshape({N, scale_factor * T, C});
+    // upsample -> crf stay bf16 between NPU ops (npu_keep_bf16); crf's output returns to the model's dtype
+    torch::Tensor out = linear_maybe_npu("upsample", x, linear->weight, linear->bias, npu_keep_bf16(x, "upsample", "crf"))
+                            .reshape({N, scale_factor * T, C});
 #else
     torch::Tensor out = linear(x).reshape({N, scale_factor * T, C});
 #endif
