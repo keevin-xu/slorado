@@ -396,13 +396,59 @@ static torch::Tensor silu_mul_npu_tensor(const torch::Tensor &t, torch::Dtype ou
     openfish_silu_mul_npu(in.data_ptr<float>(), out.data_ptr<float>(), M, K);
     return is_host_f32(t) ? out : out.to(t.device(), t.scalar_type());
 }
+
+// fc1 + silu_mul fused on the NPU (npu/experimental/gemm_bfp16w_silu): when fc1's GEMM kernel has the silu_mul epilogue
+// (its manifest's out_n is N / 2; chosen like any per-op kernel, OPENFISH_NPU_GEMM_ARTIFACTS_FC1=<folder>), one GEMM
+// writes silu(gate) * y and the silu_mul op is skipped. Zero-copy path, bf16 output only.
+static bool npu_fc1_silu_fused(const torch::Tensor &x, const torch::Tensor &w) {
+    if (x.device().is_cpu() || !openfish_npu_op_enabled("fc1") || !openfish_npu_zerocopy_enabled("fc1") ||
+        npu_gemm_out_f32("fc1")) {
+        return false;
+    }
+    static const bool fused = openfish_npu_gemm_out_n("fc1", w.size(1), w.size(0)) * 2 == (uint64_t)w.size(0);
+    return fused;
+}
+
+// fc1's weight [2H, K] = [y rows | gate rows] with its rows interleaved per 32 ([y 32g.. | gate 32g..], g = 0..H/32-1):
+// each 64-column output tile of the fused kernel then holds 32 y columns and the matching 32 gate columns
+// (experimental/gemm_bfp16w_silu/check.py perm_rows). Host fp32, cached per weight tensor.
+static const float *fc1_swiglu_weight(const torch::Tensor &w) {
+    static std::mutex mutex;
+    static std::unordered_map<const void *, torch::Tensor> cache;
+    std::lock_guard<std::mutex> guard(mutex);
+    auto it = cache.find(w.data_ptr());
+    if (it == cache.end()) {
+        const int64_t h = w.size(0) / 2, group = 32;
+        const auto g = torch::arange(h / group, torch::kLong).unsqueeze(1) * group + torch::arange(group, torch::kLong);
+        const auto idx = torch::stack({g, g + h}, 1).reshape({-1});
+        it = cache.emplace(w.data_ptr(), w.to(torch::kCPU, torch::kFloat32).index_select(0, idx).contiguous()).first;
+    }
+    return it->second.data_ptr<float>();
+}
+
+static torch::Tensor fc1_silu_npu(const torch::Tensor &x, const torch::Tensor &w, torch::Dtype out_dtype) {
+    TRACE_SCOPE(op_trace_name("fc1"));
+    const auto in = x.to(torch::kBFloat16).contiguous();
+    auto sizes = in.sizes().vec();
+    const int64_t K = sizes.back(), N = w.size(0);
+    sizes.back() = N / 2;
+    auto out = torch::empty(sizes, in.options());
+    openfish_linear_npu_dev_bf16("fc1", bf16_ptr(in), bf16_ptr(out), fc1_swiglu_weight(w), in.numel() / K, K, N);
+    return out.to(out_dtype);
+}
 #endif
 
 torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     torch::Tensor t;
+    bool fused = false;  // fc1 + silu_mul in one NPU GEMM (npu_fc1_silu_fused)
 #ifdef HAVE_NPU
-    // fc1 -> silu_mul -> fc2 (-> norm2) stay bf16 between NPU ops (npu_keep_bf16)
-    t = linear_maybe_npu("fc1", x, fc1->weight, fc1->bias, npu_keep_bf16(x, "fc1", "silu_mul"));
+    fused = npu_fc1_silu_fused(x, fc1->weight);
+    if (fused) {
+        t = fc1_silu_npu(x, fc1->weight, npu_keep_bf16(x, "fc1", "fc2") ? torch::kBFloat16 : fc1->weight.scalar_type());
+    } else {
+        // fc1 -> silu_mul -> fc2 (-> norm2) stay bf16 between NPU ops (npu_keep_bf16)
+        t = linear_maybe_npu("fc1", x, fc1->weight, fc1->bias, npu_keep_bf16(x, "fc1", "silu_mul"));
+    }
 #else
     t = at::linear(x, fc1->weight, fc1->bias);
 #endif
@@ -413,6 +459,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     dump_tensor("ff_fc1_out", t);
 #endif
     TRACE_PUSH("op:silu_mul");
+    if (!fused) {
 #ifdef USE_GPU
 #ifdef HAVE_NPU
     if (openfish_npu_op_enabled("silu_mul")) {
@@ -439,6 +486,7 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     const auto &gate = chunks[1];
     t = functional::silu(gate).mul_(y);
 #endif
+    }
     TRACE_POP();
 #ifdef OPENFISH_DUMP
     dump_tensor("ff_silu_mul_out", t);
