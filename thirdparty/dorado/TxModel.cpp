@@ -409,6 +409,18 @@ static bool npu_fc1_silu_fused(const torch::Tensor &x, const torch::Tensor &w) {
     return fused;
 }
 
+// wqkv + rope fused on the NPU (kernel epilogue rope_a, from npu/experimental/gemm_bfp16w_ropea): when wqkv's GEMM
+// kernel has it (chosen like any per-op kernel, OPENFISH_NPU_GEMM_ARTIFACTS_WQKV=<folder>) and its table length is T,
+// wqkv's output comes back with q and k rotated and rotary_emb is skipped. Zero-copy path, bf16 output, no bias.
+static bool npu_wqkv_rope_fused(const torch::Tensor &x, const torch::Tensor &w, const torch::Tensor &bias, int64_t T) {
+    if (x.device().is_cpu() || bias.defined() || !openfish_npu_op_enabled("wqkv") || !openfish_npu_zerocopy_enabled("wqkv") ||
+        npu_gemm_out_f32("wqkv")) {
+        return false;
+    }
+    static const uint64_t rows = openfish_npu_gemm_rope_rows("wqkv", w.size(1), w.size(0));
+    return rows != 0 && rows == (uint64_t)T;
+}
+
 // fc1's weight [2H, K] = [y rows | gate rows] with its rows interleaved per 32 ([y 32g.. | gate 32g..], g = 0..H/32-1):
 // each 64-column output tile of the fused kernel then holds 32 y columns and the matching 32 gate columns
 // (experimental/gemm_bfp16w_silu/check.py perm_rows). Host fp32, cached per weight tensor.
@@ -721,6 +733,12 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
         pending_qkv = torch::Tensor();
         qkv_rotated = true;
     } else {
+        if (npu_wqkv_rope_fused(x, wqkv->weight, wqkv->bias, T)) {
+            // the kernel takes SUP's own table as [T, head_dim] rows of [cos(D/2) | sin(D/2)]
+            const torch::Tensor &lut = rope_lut_host(rotary_emb->cos_buf, rotary_emb->sin_buf, T, 1, head_dim);
+            openfish_npu_gemm_set_rope_table("wqkv", lut.data_ptr<float>(), T, head_dim);
+            qkv_rotated = true;
+        }
         qkv = linear_maybe_npu("wqkv", x, wqkv->weight, wqkv->bias).view({N, T, 3, nhead, head_dim});
     }
 #else
