@@ -14,6 +14,8 @@
 
 #ifdef HAVE_NPU
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <unordered_map>
 #endif
@@ -34,12 +36,30 @@ static torch::Tensor silu_npu(const torch::Tensor &x) {
     return out;
 }
 
-// Conv1d on the NPU as im2col + the openfish NPU GEMM (OPENFISH_NPU_OPS "conv"). The fused-cast GEMM ELF
-// needs K % 256 == 0 and N % 512 == 0, so patches and the (cached, host fp32) weight are zero-padded.
+// Padding of conv's im2col GEMM: K is zero-padded to a multiple of OPENFISH_NPU_CONV_PAD_K and N to a multiple of
+// OPENFISH_NPU_CONV_PAD_N, so the shapes match the conv GEMM folder's kernels (gemm_k<Kp>_n<Np>.json). Defaults 256 /
+// 512: the registry fused-cast tiling (K % tile_k_l2 256, N % tile_n*herd_n 512). Kernels built at the real sizes
+// (npu/experimental/gemm_bf16_convpad) take e.g. 32 / 64.
+static int64_t conv_pad_env(const char *var, int64_t def) {
+    const char *e = std::getenv(var);
+    const int64_t v = e ? std::atoll(e) : def;
+    return v > 0 ? v : def;
+}
+
+// Conv1d on the NPU as im2col + the openfish NPU GEMM (OPENFISH_NPU_OPS "conv"); patches and the (cached, host fp32)
+// weight are zero-padded to the GEMM kernel's K and N (conv_pad_env above).
 static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x, int winlen, int stride) {
+    static const int64_t pad_k = conv_pad_env("OPENFISH_NPU_CONV_PAD_K", 256);
+    static const int64_t pad_n = conv_pad_env("OPENFISH_NPU_CONV_PAD_N", 512);
+    static const bool told = [] {
+        std::fprintf(stderr, "[slorado] conv im2col GEMM padding: K to a multiple of %lld, N to a multiple of %lld\n",
+                     (long long)pad_k, (long long)pad_n);
+        return true;
+    }();
+    (void)told;
     const auto &w = conv->weight;  // [Cout, Cin, k]
     const int64_t Cout = w.size(0), K = w.size(1) * w.size(2), k = w.size(2);
-    const int64_t Kp = (K + 255) / 256 * 256, Np = (Cout + 511) / 512 * 512;
+    const int64_t Kp = (K + pad_k - 1) / pad_k * pad_k, Np = (Cout + pad_n - 1) / pad_n * pad_n;
     static std::mutex mutex;
     static std::unordered_map<const void *, torch::Tensor> wcache;
     torch::Tensor wp;
