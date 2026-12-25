@@ -879,6 +879,18 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     auto run_norm = [&](RMSNorm &norm, const torch::Tensor &in, at::Tensor &weight) {
         TRACE_SCOPE("op:rmsnorm");
 #ifdef HAVE_NPU
+        if (openfish_npu_op_enabled("addrmsnorm") && !in.device().is_cpu() && openfish_npu_zerocopy_enabled("addrmsnorm")) {
+            // deepnorm residual + RMSNorm in one NPU kernel (zero-copy): the same bf16 inputs as the residual (axpy)
+            // + rmsnorm path below, so the same output
+            const float alpha = deepnorm_alpha.flatten()[0].item<float>();
+            const auto xb = x.to(torch::kBFloat16).contiguous();   // residual stream
+            const auto ib = in.to(torch::kBFloat16).contiguous();  // sublayer output
+            auto ob = torch::empty_like(ib);
+            openfish_addrmsnorm_npu_dev_bf16(alpha, bf16_ptr(xb), bf16_ptr(ib), host_weight_f32(weight), bf16_ptr(ob),
+                                             ib.numel() / ib.size(-1), ib.size(-1));
+            x = ob.to(x.scalar_type());
+            return;
+        }
         if (openfish_npu_op_enabled("rmsnorm")) {
             // deepnorm: RMSNorm(in + x * alpha) * weight; residual folded here, norm on the NPU
             const float alpha = deepnorm_alpha.flatten()[0].item<float>();
