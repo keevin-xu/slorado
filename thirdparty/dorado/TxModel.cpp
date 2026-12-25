@@ -448,6 +448,40 @@ static torch::Tensor fc1_silu_npu(const torch::Tensor &x, const torch::Tensor &w
     openfish_linear_npu_dev_bf16("fc1", bf16_ptr(in), bf16_ptr(out), fc1_swiglu_weight(w), in.numel() / K, K, N);
     return out.to(out_dtype);
 }
+
+// fc1 (+ silu_mul) -> fc2 with packed bfp16 activations between them (openfish experimental/gemm_bfp16w_pa): fc1's
+// kernel writes fc2's A tiles (bfp16, 9 bytes per 8 values) and fc2's reads them, instead of a bf16 tensor. Zero-copy
+// only, fc2 without bias. fc2 gets the values its own kernel would have converted to, so the output is the same.
+static bool npu_ff_packed(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2, const torch::Tensor &b2) {
+    if (x.device().is_cpu() || b2.defined() || !openfish_npu_op_enabled("fc2") || npu_gemm_out_f32("fc2") ||
+        !openfish_npu_zerocopy_enabled("fc1") || !openfish_npu_zerocopy_enabled("fc2")) {
+        return false;
+    }
+    static const int p1 = openfish_npu_gemm_packed("fc1", w1.size(1), w1.size(0));
+    static const int p2 = openfish_npu_gemm_packed("fc2", w2.size(1), w2.size(0));
+    return (p1 & 1) && (p2 & 2) && w2.size(1) * 2 == w1.size(0);
+}
+
+static torch::Tensor ff_packed_npu(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2,
+                                   torch::Dtype out_dtype) {
+    const auto in = x.to(torch::kBFloat16).contiguous();
+    auto sizes = in.sizes().vec();
+    const int64_t K = sizes.back(), N1 = w1.size(0), K2 = w2.size(1), N2 = w2.size(0), rows = in.numel() / K;
+    auto packed = torch::empty({rows, K2 * 9 / 8}, in.options().dtype(torch::kUInt8));
+    {
+        TRACE_SCOPE(op_trace_name("fc1"));
+        openfish_linear_npu_dev_bf16("fc1", bf16_ptr(in), reinterpret_cast<uint16_t *>(packed.data_ptr<uint8_t>()),
+                                     fc1_swiglu_weight(w1), rows, K, N1);
+    }
+    sizes.back() = N2;
+    auto out = torch::empty(sizes, in.options());
+    {
+        TRACE_SCOPE(op_trace_name("fc2"));
+        openfish_linear_npu_dev_bf16("fc2", reinterpret_cast<const uint16_t *>(packed.data_ptr<uint8_t>()), bf16_ptr(out),
+                                     host_weight_f32(w2), rows, K2, N2);
+    }
+    return out.to(out_dtype);
+}
 #endif
 
 torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
@@ -455,6 +489,10 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
     bool fused = false;  // fc1 + silu_mul in one NPU GEMM (npu_fc1_silu_fused)
 #ifdef HAVE_NPU
     fused = npu_fc1_silu_fused(x, fc1->weight);
+    if (fused && npu_ff_packed(x, fc1->weight, fc2->weight, fc2->bias)) {
+        return ff_packed_npu(x, fc1->weight, fc2->weight,
+                             npu_keep_bf16(x, "fc2", "rmsnorm") ? torch::kBFloat16 : fc2->weight.scalar_type());
+    }
     if (fused) {
         t = fc1_silu_npu(x, fc1->weight, npu_keep_bf16(x, "fc1", "fc2") ? torch::kBFloat16 : fc1->weight.scalar_type());
     } else {
