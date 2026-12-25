@@ -257,6 +257,39 @@ static bool npu_keep_bf16(const torch::Tensor &x, const char *op, const char *ne
            openfish_npu_op_enabled(next) && openfish_npu_zerocopy_enabled(op) && openfish_npu_zerocopy_enabled(next);
 }
 
+// Chained NPU buffers (openfish L; OPENFISH_NPU_CHAIN=1, zero-copy path): a tensor one NPU op hands to another lives
+// in NPU-visible iGPU memory (openfish_npu_shared_alloc), which the ops read / write in place instead of copying
+// through their own buffers; casts the model needs in between write straight into such memory. Same values as without.
+static bool npu_chain_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_CHAIN");
+        const bool v = e && std::string(e) == "1";
+        fprintf(stderr, "[slorado] chained NPU buffers: %s\n", v ? "on (OPENFISH_NPU_CHAIN=1)" : "off");
+        return v;
+    }();
+    return on;
+}
+
+// An uninitialised tensor in NPU-visible memory; rows (all but the last dim) padded to a multiple of 65536, which every
+// SUP op's launch rows divide, so a last partial launch's whole range is inside the allocation.
+static torch::Tensor npu_shared_empty(at::IntArrayRef sizes, torch::ScalarType dtype, const torch::Device &device) {
+    constexpr int64_t kRowPad = 65536;
+    int64_t numel = 1;
+    for (const auto d : sizes) numel *= d;
+    const int64_t row = sizes.back(), rows = row ? numel / row : 0;
+    const uint64_t bytes = (uint64_t)((rows + kRowPad - 1) / kRowPad * kRowPad) * row * c10::elementSize(dtype);
+    void *p = openfish_npu_shared_alloc(bytes);
+    return torch::from_blob(p, sizes, [](void *q) { openfish_npu_shared_free(q); },
+                            torch::TensorOptions().dtype(dtype).device(device));
+}
+
+// t cast to dtype (as t.to(dtype)) into NPU-visible memory
+static torch::Tensor npu_shared_cast(const torch::Tensor &t, torch::ScalarType dtype) {
+    auto out = npu_shared_empty(t.sizes(), dtype, t.device());
+    out.copy_(t);
+    return out;
+}
+
 // Deepnorm residual k = in + x * alpha in bf16: on the NPU (mlir-air axpy, op "residual") or folded on the GPU in
 // fp32. on_device: returned in iGPU memory for a zero-copy consumer, else as a host tensor (same values either way);
 // the NPU axpy itself runs zero-copy when "residual" is in OPENFISH_NPU_ZEROCOPY.
@@ -319,7 +352,9 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
                                              in.numel() / in_dim, in_dim, out_dim);
             res = out.to(out_dtype);
         } else {
-            auto out = torch::empty(sizes, in.options());
+            // chained: an NPU consumer (keep_bf16) reads the output in place
+            auto out = keep_bf16 && npu_chain_enabled() ? npu_shared_empty(sizes, torch::kBFloat16, in.device())
+                                                        : torch::empty(sizes, in.options());
             openfish_linear_npu_dev_bf16(op, bf16_ptr(in), bf16_ptr(out), host_weight_f32(weight), in.numel() / in_dim,
                                          in_dim, out_dim);
             res = out.to(out_dtype);
@@ -464,16 +499,21 @@ static bool npu_ff_packed(const torch::Tensor &x, const torch::Tensor &w1, const
 
 static torch::Tensor ff_packed_npu(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2,
                                    torch::Dtype out_dtype) {
-    const auto in = x.to(torch::kBFloat16).contiguous();
+    // chained (npu_chain_enabled): fc1's input cast, the packed activations and (for an NPU consumer) fc2's output in
+    // NPU-visible memory, read / written in place
+    const bool chain = npu_chain_enabled();
+    const auto in = chain ? npu_shared_cast(x.contiguous(), torch::kBFloat16) : x.to(torch::kBFloat16).contiguous();
     auto sizes = in.sizes().vec();
     const int64_t K = sizes.back(), N1 = w1.size(0), K2 = w2.size(1), N2 = w2.size(0), rows = in.numel() / K;
-    auto packed = torch::empty({rows, K2 * 9 / 8}, in.options().dtype(torch::kUInt8));
+    auto packed = chain ? npu_shared_empty({rows, K2 * 9 / 8}, torch::kUInt8, in.device())
+                        : torch::empty({rows, K2 * 9 / 8}, in.options().dtype(torch::kUInt8));
     {
         TRACE_SCOPE(op_trace_name("fc1"));
         openfish_linear_npu_dev_packed("fc1", bf16_ptr(in), packed.data_ptr<uint8_t>(), fc1_swiglu_weight(w1), rows, K, N1);
     }
     sizes.back() = N2;
-    auto out = torch::empty(sizes, in.options());
+    auto out = chain && out_dtype == torch::kBFloat16 ? npu_shared_empty(sizes, torch::kBFloat16, in.device())
+                                                      : torch::empty(sizes, in.options());
     {
         TRACE_SCOPE(op_trace_name("fc2"));
         openfish_linear_npu_dev_packed("fc2", packed.data_ptr<uint8_t>(), bf16_ptr(out), host_weight_f32(w2), rows, K2, N2);
@@ -919,6 +959,21 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
             // deepnorm residual + RMSNorm in one NPU kernel (zero-copy): the same bf16 inputs as the residual (axpy)
             // + rmsnorm path below, so the same output
             const float alpha = deepnorm_alpha.flatten()[0].item<float>();
+            if (npu_chain_enabled()) {
+                // chained: x and in cast / copied straight into the kernel's [x | in] rows in NPU-visible memory, the
+                // output written in place (same values as the branch below)
+                const int64_t N = in.size(-1);
+                auto xy_sizes = in.sizes().vec();
+                xy_sizes.back() = 2 * N;
+                auto xy = npu_shared_empty(xy_sizes, torch::kBFloat16, in.device());
+                xy.narrow(-1, 0, N).copy_(x);   // residual stream, as x.to(bf16)
+                xy.narrow(-1, N, N).copy_(in);  // sublayer output, as in.to(bf16)
+                auto ob = npu_shared_empty(in.sizes(), torch::kBFloat16, in.device());
+                openfish_addrmsnorm_npu_dev_xy(alpha, bf16_ptr(xy), host_weight_f32(weight), bf16_ptr(ob),
+                                               in.numel() / N, N);
+                x = ob.to(x.scalar_type());
+                return;
+            }
             const auto xb = x.to(torch::kBFloat16).contiguous();   // residual stream
             const auto ib = in.to(torch::kBFloat16).contiguous();  // sublayer output
             auto ob = torch::empty_like(ib);
