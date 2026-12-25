@@ -449,7 +449,7 @@ static torch::Tensor fc1_silu_npu(const torch::Tensor &x, const torch::Tensor &w
     return out.to(out_dtype);
 }
 
-// fc1 (+ silu_mul) -> fc2 with packed bfp16 activations between them (openfish experimental/gemm_bfp16w_pa): fc1's
+// fc1 (+ silu_mul) -> fc2 with packed bfp16 activations between them (openfish I part 1, default since R59): fc1's
 // kernel writes fc2's A tiles (bfp16, 9 bytes per 8 values) and fc2's reads them, instead of a bf16 tensor. Zero-copy
 // only, fc2 without bias. fc2 gets the values its own kernel would have converted to, so the output is the same.
 static bool npu_ff_packed(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2, const torch::Tensor &b2) {
@@ -470,15 +470,13 @@ static torch::Tensor ff_packed_npu(const torch::Tensor &x, const torch::Tensor &
     auto packed = torch::empty({rows, K2 * 9 / 8}, in.options().dtype(torch::kUInt8));
     {
         TRACE_SCOPE(op_trace_name("fc1"));
-        openfish_linear_npu_dev_bf16("fc1", bf16_ptr(in), reinterpret_cast<uint16_t *>(packed.data_ptr<uint8_t>()),
-                                     fc1_swiglu_weight(w1), rows, K, N1);
+        openfish_linear_npu_dev_packed("fc1", bf16_ptr(in), packed.data_ptr<uint8_t>(), fc1_swiglu_weight(w1), rows, K, N1);
     }
     sizes.back() = N2;
     auto out = torch::empty(sizes, in.options());
     {
         TRACE_SCOPE(op_trace_name("fc2"));
-        openfish_linear_npu_dev_bf16("fc2", reinterpret_cast<const uint16_t *>(packed.data_ptr<uint8_t>()), bf16_ptr(out),
-                                     host_weight_f32(w2), rows, K2, N2);
+        openfish_linear_npu_dev_packed("fc2", packed.data_ptr<uint8_t>(), bf16_ptr(out), host_weight_f32(w2), rows, K2, N2);
     }
     return out.to(out_dtype);
 }
