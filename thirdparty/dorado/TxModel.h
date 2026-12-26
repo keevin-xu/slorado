@@ -46,6 +46,10 @@ struct GatedMLPImpl : torch::nn::Module {
     int in_features;
     int hidden_features;
     torch::nn::Linear fc1{nullptr}, fc2{nullptr};
+#ifdef HAVE_NPU
+    // fc1's A as packed bfp16 rows from norm1 (OPENFISH_NPU_OPS addrmspack + fc1_rg; experimental/norm_pack)
+    torch::Tensor pending_a;
+#endif
 };
 
 TORCH_MODULE(GatedMLP);
@@ -112,6 +116,8 @@ struct MultiHeadAttentionImpl : torch::nn::Module {
 #ifdef HAVE_NPU
     // q, k (rotated) and v from the previous layer's fused NPU norm2 + wqkv + RoPE (OPENFISH_NPU_OPS rms_qkv_rope)
     torch::Tensor pending_qkv;
+    // wqkv's A as packed bfp16 rows from the previous layer's norm2 (OPENFISH_NPU_OPS addrmspack + wqkv_rg)
+    torch::Tensor pending_a;
 #endif
 
     tx_stats_t *model_stats;

@@ -480,6 +480,25 @@ static bool npu_wqkv_rope_fused(const torch::Tensor &x, const torch::Tensor &w, 
     return rows != 0 && rows == (uint64_t)T;
 }
 
+// I part 2: "addrmspack" in OPENFISH_NPU_OPS, chained zero-copy addrmsnorm (see npu_fc1_rg)
+static bool npu_norm_pack_ok() {
+    static const bool ok = openfish_npu_op_enabled("addrmspack") && npu_chain_enabled() &&
+                           openfish_npu_zerocopy_enabled("addrmsnorm") && openfish_npu_op_enabled("addrmsnorm");
+    return ok;
+}
+
+// I part 2: the next layer's wqkv reads packed A rows written by this layer's norm2 (op wqkv_rg, rope_a + a_rg kernel)
+static bool npu_wqkv_rg(const torch::Tensor &x, const torch::Tensor &w, const torch::Tensor &bias, int64_t T) {
+    if (!npu_norm_pack_ok() || x.device().is_cpu() || bias.defined() || !openfish_npu_op_enabled("wqkv_rg") ||
+        !openfish_npu_zerocopy_enabled("wqkv_rg")) {
+        return false;
+    }
+    static const bool ok = (openfish_npu_gemm_packed("wqkv_rg", w.size(1), w.size(0)) & 2) &&
+                           openfish_npu_gemm_a_rg("wqkv_rg", w.size(1), w.size(0)) != 0;
+    static const uint64_t rows = openfish_npu_gemm_rope_rows("wqkv_rg", w.size(1), w.size(0));
+    return ok && rows == (uint64_t)T;
+}
+
 // fc1's weight [2H, K] = [y rows | gate rows] with its rows interleaved per 32 ([y 32g.. | gate 32g..], g = 0..H/32-1):
 // each 64-column output tile of the fused kernel then holds 32 y columns and the matching 32 gate columns
 // (experimental/gemm_bfp16w_silu/check.py perm_rows). Host fp32, cached per weight tensor.
@@ -521,23 +540,44 @@ static bool npu_ff_packed(const torch::Tensor &x, const torch::Tensor &w1, const
     return (p1 & 1) && (p2 & 2) && w2.size(1) * 2 == w1.size(0);
 }
 
+// I part 2 (npu/experimental/norm_pack): norm1 writes fc1's A as packed bfp16 rows (row-group order) next to its bf16
+// output, and fc1 (op "fc1_rg", a kernel reading them) skips its input conversion; likewise norm2 for the next
+// layer's wqkv ("wqkv_rg", rope table kept in its persistent A buffer). Chained zero-copy only; "addrmspack" in
+// OPENFISH_NPU_OPS plus the consumer op. The kernels read the values they would have converted: same output.
+static bool npu_fc1_rg(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2, const torch::Tensor &b2) {
+    if (!npu_norm_pack_ok() || !openfish_npu_op_enabled("fc1_rg") || !npu_fc1_silu_fused(x, w1) ||
+        !npu_ff_packed(x, w1, w2, b2)) {
+        return false;
+    }
+    static const bool ok = openfish_npu_gemm_packed("fc1_rg", w1.size(1), w1.size(0)) == 3 &&
+                           openfish_npu_gemm_a_rg("fc1_rg", w1.size(1), w1.size(0)) != 0;
+    return ok;
+}
+
 static torch::Tensor ff_packed_npu(const torch::Tensor &x, const torch::Tensor &w1, const torch::Tensor &w2,
-                                   torch::Dtype out_dtype) {
+                                   torch::Dtype out_dtype, const torch::Tensor &a_rg = torch::Tensor()) {
     // chained (npu_chain_enabled): fc1's input cast, the packed activations and (for an NPU consumer) fc2's output in
-    // NPU-visible memory, read / written in place
+    // NPU-visible memory, read / written in place. a_rg (I part 2): fc1's A already packed by norm1 (op fc1_rg), no cast
     const bool chain = npu_chain_enabled();
-    const auto in = chain ? npu_shared_cast(x.contiguous(), torch::kBFloat16) : x.to(torch::kBFloat16).contiguous();
+    const auto in = a_rg.defined() ? x : chain ? npu_shared_cast(x.contiguous(), torch::kBFloat16)
+                                               : x.to(torch::kBFloat16).contiguous();
     auto sizes = in.sizes().vec();
     const int64_t K = sizes.back(), N1 = w1.size(0), K2 = w2.size(1), N2 = w2.size(0), rows = in.numel() / K;
     auto packed = chain ? npu_shared_empty({rows, K2 * 9 / 8}, torch::kUInt8, in.device())
                         : torch::empty({rows, K2 * 9 / 8}, in.options().dtype(torch::kUInt8));
     {
         TRACE_SCOPE(op_trace_name("fc1"));
-        openfish_linear_npu_dev_packed("fc1", bf16_ptr(in), packed.data_ptr<uint8_t>(), fc1_swiglu_weight(w1), rows, K, N1);
+        if (a_rg.defined()) {
+            TORCH_CHECK(a_rg.size(0) == rows, "fc1_rg: packed A rows != x rows");
+            openfish_linear_npu_dev_packed("fc1_rg", a_rg.data_ptr<uint8_t>(), packed.data_ptr<uint8_t>(),
+                                           fc1_swiglu_weight(w1), rows, K, N1);
+        } else {
+            openfish_linear_npu_dev_packed("fc1", bf16_ptr(in), packed.data_ptr<uint8_t>(), fc1_swiglu_weight(w1), rows, K, N1);
+        }
     }
     sizes.back() = N2;
     auto out = chain && out_dtype == torch::kBFloat16 ? npu_shared_empty(sizes, torch::kBFloat16, in.device())
-                                                      : torch::empty(sizes, in.options());
+                                                      : torch::empty(sizes, in.options().dtype(torch::kBFloat16));
     {
         TRACE_SCOPE(op_trace_name("fc2"));
         openfish_linear_npu_dev_packed("fc2", packed.data_ptr<uint8_t>(), bf16_ptr(out), host_weight_f32(w2), rows, K2, N2);
@@ -552,9 +592,12 @@ torch::Tensor GatedMLPImpl::forward(const torch::Tensor &x) {
 #ifdef HAVE_NPU
     fused = npu_fc1_silu_fused(x, fc1->weight);
     if (fused && npu_ff_packed(x, fc1->weight, fc2->weight, fc2->bias)) {
+        torch::Tensor a_rg;
+        std::swap(a_rg, pending_a);
         return ff_packed_npu(x, fc1->weight, fc2->weight,
-                             npu_keep_bf16(x, "fc2", "rmsnorm") ? torch::kBFloat16 : fc2->weight.scalar_type());
+                             npu_keep_bf16(x, "fc2", "rmsnorm") ? torch::kBFloat16 : fc2->weight.scalar_type(), a_rg);
     }
+    pending_a = torch::Tensor();
     if (fused) {
         t = fc1_silu_npu(x, fc1->weight, npu_keep_bf16(x, "fc1", "fc2") ? torch::kBFloat16 : fc1->weight.scalar_type());
     } else {
@@ -832,6 +875,17 @@ torch::Tensor MultiHeadAttentionImpl::forward(torch::Tensor x) {
         qkv = pending_qkv;
         pending_qkv = torch::Tensor();
         qkv_rotated = true;
+    } else if (pending_a.defined()) {
+        // I part 2: A packed by the previous layer's norm2 (rope table in place); q / k come back rotated
+        TRACE_SCOPE(op_trace_name("wqkv"));
+        TORCH_CHECK(pending_a.size(0) == N * T, "wqkv_rg: packed A rows != N * T");
+        const int64_t out_dim = wqkv->weight.size(0);
+        auto out = npu_gemm_out_empty({N, T, out_dim}, x.options().dtype(torch::kBFloat16), false);
+        openfish_linear_npu_dev_packed("wqkv_rg", pending_a.data_ptr<uint8_t>(), bf16_ptr(out),
+                                       host_weight_f32(wqkv->weight), N * T, C, out_dim);
+        pending_a = torch::Tensor();
+        qkv = out.to(wqkv->weight.scalar_type()).view({N, T, 3, nhead, head_dim});
+        qkv_rotated = true;
     } else {
         if (npu_wqkv_rope_fused(x, wqkv->weight, wqkv->bias, T)) {
             // the kernel takes SUP's own table as [T, head_dim] rows of [cos(D/2) | sin(D/2)]
@@ -976,7 +1030,7 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
     const auto deepnorm_alpha = named_buffers()["deepnorm_alpha"];
     double a, b;
 
-    auto run_norm = [&](RMSNorm &norm, const torch::Tensor &in, at::Tensor &weight) {
+    auto run_norm = [&](RMSNorm &norm, const torch::Tensor &in, at::Tensor &weight, uint8_t *packed = nullptr) {
         TRACE_SCOPE("op:rmsnorm");
 #ifdef HAVE_NPU
         if (openfish_npu_op_enabled("addrmsnorm") && !in.device().is_cpu() && openfish_npu_zerocopy_enabled("addrmsnorm")) {
@@ -993,8 +1047,13 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
                 xy.narrow(-1, 0, N).copy_(x);   // residual stream, as x.to(bf16)
                 xy.narrow(-1, N, N).copy_(in);  // sublayer output, as in.to(bf16)
                 auto ob = npu_shared_empty(in.sizes(), torch::kBFloat16, in.device());
-                openfish_addrmsnorm_npu_dev_xy(alpha, bf16_ptr(xy), host_weight_f32(weight), bf16_ptr(ob),
-                                               in.numel() / N, N);
+                if (packed) {  // I part 2: also the rows as the next GEMM's packed A (row-group order)
+                    openfish_addrmsnorm_npu_dev_xy_pack(alpha, bf16_ptr(xy), host_weight_f32(weight), bf16_ptr(ob), packed,
+                                                        in.numel() / N, N);
+                } else {
+                    openfish_addrmsnorm_npu_dev_xy(alpha, bf16_ptr(xy), host_weight_f32(weight), bf16_ptr(ob),
+                                                   in.numel() / N, N);
+                }
                 x = ob.to(x.scalar_type());
                 return;
             }
@@ -1093,6 +1152,15 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
 #endif
     a = realtime();
     TRACE_PUSH("stage:norm1");
+#ifdef HAVE_NPU
+    if (npu_fc1_rg(attn, ff->fc1->weight, ff->fc2->weight, ff->fc2->bias)) {
+        const int64_t K = ff->fc1->weight.size(1), rows = attn.numel() / K;
+        const int64_t rb = (int64_t)openfish_npu_gemm_a_rg("fc1_rg", K, ff->fc1->weight.size(0)) * 9;
+        auto pk = npu_shared_empty({rows, rb}, torch::kUInt8, attn.device());
+        run_norm(norm1, attn, norm1->weight, pk.data_ptr<uint8_t>());
+        ff->pending_a = pk;
+    } else
+#endif
     run_norm(norm1, attn, norm1->weight);
 #ifdef OPENFISH_DUMP
     dump_tensor("norm1_out", x);
@@ -1147,6 +1215,16 @@ torch::Tensor TxEncoderImpl::forward(torch::Tensor x) {
             x = from_host_bf16(normed, residual);
             nattn->pending_qkv = from_host_bf16(qkv, residual).view({N, T, 3, H, D});
         }
+    } else if (next_layer && npu_wqkv_rg(f, next_layer->self_attn->wqkv->weight, next_layer->self_attn->wqkv->bias, f.size(1))) {
+        auto &nattn = next_layer->self_attn;
+        const int64_t N = f.size(0), T = f.size(1), C = f.size(2), out_dim = nattn->wqkv->weight.size(0);
+        const torch::Tensor &lut = rope_lut_host(nattn->rotary_emb->cos_buf, nattn->rotary_emb->sin_buf, T, 1, nattn->head_dim);
+        openfish_npu_gemm_set_rope_table("wqkv_rg", lut.data_ptr<float>(), T, nattn->head_dim);
+        const int64_t rb = (int64_t)openfish_npu_gemm_a_rg("wqkv_rg", C, out_dim) * 9;
+        auto pk = torch::from_blob(openfish_npu_gemm_rg_buffer("wqkv_rg", N * T, C, out_dim), {N * T, rb},
+                                   torch::TensorOptions().dtype(torch::kUInt8).device(f.device()));
+        run_norm(norm2, f, norm2->weight, pk.data_ptr<uint8_t>());
+        nattn->pending_a = pk;
     } else
 #endif
     run_norm(norm2, f, norm2->weight);
