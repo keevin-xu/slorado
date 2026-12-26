@@ -119,6 +119,52 @@ static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x,
         wp = it->second;
     }
     const int64_t N = x.size(0);
+    // J-c (openfish npu/experimental/conv_win): when this layer's conv kernel reads its windows straight from the
+    // padded time-major input (manifest conv_x), no im2col: x is copied once into X [chunks, tpad, Cin] bf16 in
+    // NPU-visible memory (zero-padded rows) and the weights go in [tap][channel] K order. Not bit-identical to the
+    // im2col path (the K summation order differs).
+    uint64_t geom[5] = {0, 0, 0, 0, 0};
+    const bool zc_bf16 = !(x.device().is_cpu() && x.scalar_type() == torch::kFloat32) && openfish_npu_zerocopy_enabled("conv") &&
+                         !npu_gemm_out_f32("conv");
+    if (zc_bf16 && Kp == K && Np == Cout && openfish_npu_gemm_conv_x("conv", Kp, Np, geom)) {
+        const int64_t Cin = w.size(1), Tin = x.size(2), p = winlen / 2;
+        const int64_t tpad = geom[0], tout = geom[3], cpl = geom[4] / geom[3];  // chunks per launch
+        const int64_t Tout = (Tin + 2 * p - k) / stride + 1;
+        TORCH_CHECK((int64_t)geom[1] == Cin && (int64_t)geom[2] == stride && tout == Tout && tpad >= Tin + 2 * p &&
+                        (Tout - 1) * stride + k <= tpad,
+                    "conv_x kernel geometry does not match the layer");
+        static std::unordered_map<const void *, torch::Tensor> wjcache;
+        torch::Tensor wj;
+        {
+            std::lock_guard<std::mutex> guard(mutex);
+            auto it = wjcache.find(w.data_ptr());
+            if (it == wjcache.end()) {  // [Cout, k, Cin]: K = tap * Cin + channel
+                it = wjcache.emplace(w.data_ptr(), w.permute({0, 2, 1}).reshape({Cout, K}).to(torch::kCPU, torch::kFloat32).contiguous())
+                         .first;
+            }
+            wj = it->second;
+        }
+        auto out = torch::empty({N, Tout, Cout}, x.options());
+        const auto xt = x.permute({0, 2, 1});  // [N, Tin, Cin]
+        const int64_t slice = std::max<int64_t>((std::max<int64_t>(8, conv_min_rows() / Tout) + cpl - 1) / cpl * cpl, cpl);
+        for (int64_t b = 0; b < N; b += slice) {
+            const int64_t nb = std::min(slice, N - b), nalloc = (nb + cpl - 1) / cpl * cpl;
+            void *px = openfish_npu_shared_alloc((uint64_t)nalloc * tpad * Cin * sizeof(uint16_t));
+            auto X = torch::from_blob(px, {nalloc, tpad, Cin}, [](void *q) { openfish_npu_shared_free(q); },
+                                      torch::TensorOptions().dtype(torch::kBFloat16).device(x.device()));
+            X.narrow(1, 0, p).zero_();
+            X.narrow(1, p + Tin, tpad - p - Tin).zero_();
+            X.narrow(0, 0, nb).narrow(1, p, Tin).copy_(xt.narrow(0, b, nb));
+            auto ob = torch::empty({nb * Tout, Np}, x.options().dtype(torch::kBFloat16));
+            openfish_linear_npu_dev_bf16("conv", reinterpret_cast<const uint16_t *>(X.data_ptr()),
+                                         reinterpret_cast<uint16_t *>(ob.data_ptr()), wj.data_ptr<float>(), nb * Tout, Kp, Np);
+            out.narrow(0, b, nb).copy_(ob.reshape({nb, Tout, Cout}));
+        }
+        if (conv->bias.defined()) {
+            out.add_(conv->bias);
+        }
+        return out.permute({0, 2, 1});
+    }
     auto patches = torch::constant_pad_nd(x, {winlen / 2, winlen / 2}).unfold(2, k, stride).permute({0, 2, 1, 3});
     const int64_t Tout = patches.size(1);  // [N, Tout, Cin, k]
     auto out = torch::empty({N, Tout, Cout}, x.options());
