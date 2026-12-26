@@ -60,6 +60,37 @@ static bool conv_overlap_enabled() {
     return on;
 }
 
+// J (openfish npu/experimental/README.md), both off by default, same values either way:
+//  OPENFISH_NPU_CONV_ROWS=R: at least R rows (chunks x Tout) per NPU call, so the short layers fill whole launches
+//    (conv5 has 8 x 1024 rows per call against a 16,384-row kernel: half of every launch is padding);
+//  OPENFISH_NPU_CONV_POOL=1: the padded bf16 im2col rows are gathered by one copy straight into NPU-visible memory and
+//    the result is written there too (bound in place: no staging copies), instead of reshape + pad + cast + staging.
+static int64_t conv_min_rows() {
+    static const int64_t v = [] {
+        const char *e = std::getenv("OPENFISH_NPU_CONV_ROWS");
+        const int64_t r = e ? std::atoll(e) : 0;
+        if (r > 0) std::fprintf(stderr, "[slorado] conv: at least %lld rows per NPU call (OPENFISH_NPU_CONV_ROWS)\n", (long long)r);
+        return r;
+    }();
+    return v;
+}
+static bool conv_pool_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_CONV_POOL");
+        const bool v = e && std::string(e) == "1";
+        if (v) std::fprintf(stderr, "[slorado] conv: im2col gathered into NPU-visible memory, output there too (OPENFISH_NPU_CONV_POOL=1)\n");
+        return v;
+    }();
+    return on;
+}
+// an uninitialised tensor in NPU-visible memory, rows padded to 65536 (as TxModel's npu_shared_empty)
+static torch::Tensor conv_shared_empty(int64_t rows, int64_t cols, const torch::Device &device) {
+    const uint64_t bytes = (uint64_t)((rows + 65535) / 65536 * 65536) * cols * sizeof(uint16_t);
+    void *p = openfish_npu_shared_alloc(bytes);
+    return torch::from_blob(p, {rows, cols}, [](void *q) { openfish_npu_shared_free(q); },
+                            torch::TensorOptions().dtype(torch::kBFloat16).device(device));
+}
+
 // Conv1d on the NPU as im2col + the openfish NPU GEMM (OPENFISH_NPU_OPS "conv"); patches and the (cached, host fp32)
 // weight are zero-padded to the GEMM kernel's K and N (conv_pad_env above).
 static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x, int winlen, int stride) {
@@ -91,7 +122,8 @@ static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x,
     auto patches = torch::constant_pad_nd(x, {winlen / 2, winlen / 2}).unfold(2, k, stride).permute({0, 2, 1, 3});
     const int64_t Tout = patches.size(1);  // [N, Tout, Cin, k]
     auto out = torch::empty({N, Tout, Cout}, x.options());
-    const int64_t slice = 8;  // chunks per NPU call: bounds the host fp32 im2col buffer
+    int64_t slice = 8;  // chunks per NPU call: bounds the host fp32 im2col buffer
+    if (conv_min_rows() > 0) slice = std::max<int64_t>(slice, (conv_min_rows() + Tout - 1) / Tout);
     const bool host = x.device().is_cpu() && x.scalar_type() == torch::kFloat32;
     if (!host && openfish_npu_zerocopy_enabled("conv") && !npu_gemm_out_f32("conv") && conv_overlap_enabled()) {
         // same casts as the zero-copy path below; slice b + 1's prep is queued before slice b's GEMM is waited for
@@ -122,6 +154,18 @@ static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x,
     } else
     for (int64_t b = 0; b < N; b += slice) {
         const int64_t nb = std::min(slice, N - b);
+        if (!host && openfish_npu_zerocopy_enabled("conv") && !npu_gemm_out_f32("conv") && conv_pool_enabled()) {
+            // J-b: one strided gather + cast (as reshape -> pad -> .to(bf16): same values), zero pad columns
+            const int64_t rows = nb * Tout;
+            auto ab = conv_shared_empty(rows, Kp, x.device());
+            if (Kp != K) ab.narrow(1, K, Kp - K).zero_();
+            ab.narrow(1, 0, K).view({nb, Tout, w.size(1), k}).copy_(patches.narrow(0, b, nb));
+            auto ob = conv_shared_empty(rows, Np, x.device());
+            openfish_linear_npu_dev_bf16("conv", reinterpret_cast<const uint16_t *>(ab.data_ptr()),
+                                         reinterpret_cast<uint16_t *>(ob.data_ptr()), wp.data_ptr<float>(), rows, Kp, Np);
+            out.narrow(0, b, nb).copy_(ob.narrow(1, 0, Cout).reshape({nb, Tout, Cout}));
+            continue;
+        }
         if (!host && openfish_npu_zerocopy_enabled("conv")) {
             // zero-copy: patches, NPU input and result stay in iGPU memory (same casts as the copy path below)
             auto ab = patches.narrow(0, b, nb).reshape({nb * Tout, K});
