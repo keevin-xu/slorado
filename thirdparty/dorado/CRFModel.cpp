@@ -46,6 +46,20 @@ static int64_t conv_pad_env(const char *var, int64_t def) {
     return v > 0 ? v : def;
 }
 
+// P (openfish npu/experimental/README.md): OPENFISH_NPU_CONV_OVERLAP=1 starts each slice's NPU GEMM, then queues the
+// next slice's im2col / pad / bf16 cast on the iGPU before waiting for it, so that prep runs while the NPU computes
+// (zero-copy, bf16 output, OPENFISH_NPU_INFLIGHT=1). Same values as without.
+static bool conv_overlap_enabled() {
+    static const bool on = [] {
+        const char *e = std::getenv("OPENFISH_NPU_CONV_OVERLAP");
+        const bool v = e && std::string(e) == "1";
+        std::fprintf(stderr, "[slorado] conv: next slice's im2col prep during the NPU GEMM: %s\n",
+                     v ? "on (OPENFISH_NPU_CONV_OVERLAP=1)" : "off");
+        return v;
+    }();
+    return on;
+}
+
 // Conv1d on the NPU as im2col + the openfish NPU GEMM (OPENFISH_NPU_OPS "conv"); patches and the (cached, host fp32)
 // weight are zero-padded to the GEMM kernel's K and N (conv_pad_env above).
 static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x, int winlen, int stride) {
@@ -79,6 +93,33 @@ static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x,
     auto out = torch::empty({N, Tout, Cout}, x.options());
     const int64_t slice = 8;  // chunks per NPU call: bounds the host fp32 im2col buffer
     const bool host = x.device().is_cpu() && x.scalar_type() == torch::kFloat32;
+    if (!host && openfish_npu_zerocopy_enabled("conv") && !npu_gemm_out_f32("conv") && conv_overlap_enabled()) {
+        // same casts as the zero-copy path below; slice b + 1's prep is queued before slice b's GEMM is waited for
+        const auto prep = [&](int64_t b, int64_t nb) {
+            auto ab = patches.narrow(0, b, nb).reshape({nb * Tout, K});
+            if (Kp != K) {
+                ab = torch::constant_pad_nd(ab, {0, Kp - K});
+            }
+            return ab.to(torch::kBFloat16).contiguous();
+        };
+        torch::Tensor prev_ab, prev_ob;
+        int64_t prev_b = -1, prev_nb = 0;
+        const auto finish_prev = [&]() {
+            openfish_linear_npu_dev_wait("conv");
+            out.narrow(0, prev_b, prev_nb).copy_(prev_ob.narrow(1, 0, Cout).reshape({prev_nb, Tout, Cout}));
+        };
+        for (int64_t b = 0; b < N; b += slice) {
+            const int64_t nb = std::min(slice, N - b);
+            auto ab = prep(b, nb);  // runs on the iGPU while the NPU computes slice prev_b
+            if (prev_b >= 0) finish_prev();
+            auto ob = torch::empty({nb * Tout, Np}, ab.options());
+            openfish_linear_npu_dev_bf16_start("conv", reinterpret_cast<const uint16_t *>(ab.data_ptr()),
+                                               reinterpret_cast<uint16_t *>(ob.data_ptr()), wp.data_ptr<float>(), nb * Tout,
+                                               Kp, Np);
+            prev_ab = ab, prev_ob = ob, prev_b = b, prev_nb = nb;
+        }
+        if (prev_b >= 0) finish_prev();
+    } else
     for (int64_t b = 0; b < N; b += slice) {
         const int64_t nb = std::min(slice, N - b);
         if (!host && openfish_npu_zerocopy_enabled("conv")) {
