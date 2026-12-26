@@ -24,6 +24,9 @@ using namespace torch::nn;
 
 #ifdef HAVE_NPU
 bool npu_gemm_out_f32(const char *op);  // TxModel.cpp: OPENFISH_NPU_GEMM_OUT[_<OP>]=f32
+// TxModel.cpp: bf16 GEMM input / output, in NPU-visible memory with OPENFISH_NPU_CHAIN=2
+torch::Tensor npu_gemm_in_bf16(const torch::Tensor &x);
+torch::Tensor npu_gemm_out_empty(at::IntArrayRef sizes, const torch::TensorOptions &opts, bool to_npu);
 
 // swish on the NPU (mlir-air silu, op "swish"): bf16 on the host, back into x's device, dtype and memory layout.
 static torch::Tensor silu_npu(const torch::Tensor &x) {
@@ -87,14 +90,14 @@ static torch::Tensor conv1d_npu(torch::nn::Conv1d &conv, const torch::Tensor &x,
             if (Kp != K) {
                 ab = torch::constant_pad_nd(ab, {0, Kp - K});
             }
-            ab = ab.to(torch::kBFloat16).contiguous();
+            ab = npu_gemm_in_bf16(ab);
             const auto *ap = reinterpret_cast<const uint16_t *>(ab.data_ptr());
             torch::Tensor ob;
             if (npu_gemm_out_f32("conv")) {
                 ob = torch::empty({nb * Tout, Np}, ab.options().dtype(torch::kFloat32));
                 openfish_linear_npu_dev_bf16_f32("conv", ap, ob.data_ptr<float>(), wp.data_ptr<float>(), nb * Tout, Kp, Np);
             } else {
-                ob = torch::empty({nb * Tout, Np}, ab.options());
+                ob = npu_gemm_out_empty({nb * Tout, Np}, ab.options(), false);
                 openfish_linear_npu_dev_bf16("conv", ap, reinterpret_cast<uint16_t *>(ob.data_ptr()), wp.data_ptr<float>(),
                                              nb * Tout, Kp, Np);
             }

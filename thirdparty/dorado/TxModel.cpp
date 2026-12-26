@@ -260,15 +260,21 @@ static bool npu_keep_bf16(const torch::Tensor &x, const char *op, const char *ne
 // Chained NPU buffers (openfish L; OPENFISH_NPU_CHAIN=1, zero-copy path): a tensor one NPU op hands to another lives
 // in NPU-visible iGPU memory (openfish_npu_shared_alloc), which the ops read / write in place instead of copying
 // through their own buffers; casts the model needs in between write straight into such memory. Same values as without.
-static bool npu_chain_enabled() {
-    static const bool on = [] {
+// OPENFISH_NPU_CHAIN=2 (openfish N, R66) also puts in such memory every bf16 NPU GEMM input cast (out_proj, wqkv, conv)
+// and output, including outputs an iGPU op reads (wqkv -> attention, crf -> decode, conv), so no op copies through its
+// staging buffer (wqkv's rope-extended input rows still do).
+static int npu_chain_level() {
+    static const int level = [] {
         const char *e = std::getenv("OPENFISH_NPU_CHAIN");
-        const bool v = e && std::string(e) == "1";
-        fprintf(stderr, "[slorado] chained NPU buffers: %s\n", v ? "on (OPENFISH_NPU_CHAIN=1)" : "off");
+        const int v = e && std::string(e) == "2" ? 2 : e && std::string(e) == "1" ? 1 : 0;
+        fprintf(stderr, "[slorado] chained NPU buffers: %s\n",
+                v == 2 ? "on, all GEMM inputs / outputs (OPENFISH_NPU_CHAIN=2)" : v ? "on (OPENFISH_NPU_CHAIN=1)" : "off");
         return v;
     }();
-    return on;
+    return level;
 }
+static bool npu_chain_enabled() { return npu_chain_level() >= 1; }
+static bool npu_chain_all() { return npu_chain_level() >= 2; }
 
 // An uninitialised tensor in NPU-visible memory; rows (all but the last dim) padded to a multiple of 65536, which every
 // SUP op's launch rows divide, so a last partial launch's whole range is inside the allocation.
@@ -288,6 +294,24 @@ static torch::Tensor npu_shared_cast(const torch::Tensor &t, torch::ScalarType d
     auto out = npu_shared_empty(t.sizes(), dtype, t.device());
     out.copy_(t);
     return out;
+}
+
+// A bf16 NPU GEMM input: x.to(kBFloat16).contiguous(), cast into NPU-visible memory with OPENFISH_NPU_CHAIN=2 (same
+// values). An input already bf16 and contiguous is used as it is (an NPU producer's output is already in that memory).
+torch::Tensor npu_gemm_in_bf16(const torch::Tensor &x) {
+    if (npu_chain_all() && !(x.scalar_type() == torch::kBFloat16 && x.is_contiguous())) {
+        return npu_shared_cast(x, torch::kBFloat16);
+    }
+    return x.to(torch::kBFloat16).contiguous();
+}
+
+// An uninitialised NPU GEMM output: in NPU-visible memory when chained and an NPU op reads it (to_npu), or always with
+// OPENFISH_NPU_CHAIN=2; else ordinary iGPU memory.
+torch::Tensor npu_gemm_out_empty(at::IntArrayRef sizes, const torch::TensorOptions &opts, bool to_npu) {
+    if ((to_npu && npu_chain_enabled()) || npu_chain_all()) {
+        return npu_shared_empty(sizes, opts.dtype().toScalarType(), opts.device());
+    }
+    return torch::empty(sizes, opts);
 }
 
 // Deepnorm residual k = in + x * alpha in bf16: on the NPU (mlir-air axpy, op "residual") or folded on the GPU in
@@ -340,7 +364,7 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
         // zero-copy (OPENFISH_NPU_ZEROCOPY): the bf16 input and the NPU result stay in iGPU memory; same casts as below
         // (x may already be bf16, from an NPU producer, which makes this cast a no-op)
         const auto out_dtype = keep_bf16 ? torch::kBFloat16 : weight.scalar_type();
-        const auto in = x.to(torch::kBFloat16).contiguous();
+        const auto in = npu_gemm_in_bf16(x);
         auto sizes = in.sizes().vec();
         const int64_t in_dim = sizes.back();
         const int64_t out_dim = weight.size(0);
@@ -352,9 +376,8 @@ static torch::Tensor linear_maybe_npu(const char *op, const torch::Tensor &x, co
                                              in.numel() / in_dim, in_dim, out_dim);
             res = out.to(out_dtype);
         } else {
-            // chained: an NPU consumer (keep_bf16) reads the output in place
-            auto out = keep_bf16 && npu_chain_enabled() ? npu_shared_empty(sizes, torch::kBFloat16, in.device())
-                                                        : torch::empty(sizes, in.options());
+            // chained: an NPU consumer (keep_bf16) reads the output in place (any consumer with OPENFISH_NPU_CHAIN=2)
+            auto out = npu_gemm_out_empty(sizes, in.options(), keep_bf16);
             openfish_linear_npu_dev_bf16(op, bf16_ptr(in), bf16_ptr(out), host_weight_f32(weight), in.numel() / in_dim,
                                          in_dim, out_dim);
             res = out.to(out_dtype);
