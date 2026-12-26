@@ -260,9 +260,10 @@ static bool npu_keep_bf16(const torch::Tensor &x, const char *op, const char *ne
 // Chained NPU buffers (openfish L; OPENFISH_NPU_CHAIN=1, zero-copy path): a tensor one NPU op hands to another lives
 // in NPU-visible iGPU memory (openfish_npu_shared_alloc), which the ops read / write in place instead of copying
 // through their own buffers; casts the model needs in between write straight into such memory. Same values as without.
-// OPENFISH_NPU_CHAIN=2 (openfish N, R66) also puts in such memory every bf16 NPU GEMM input cast (out_proj, wqkv, conv)
-// and output, including outputs an iGPU op reads (wqkv -> attention, crf -> decode, conv), so no op copies through its
-// staging buffer (wqkv's rope-extended input rows still do).
+// OPENFISH_NPU_CHAIN=2 (openfish N, R66) also puts in such memory the bf16 input cast and the output of every
+// linear_maybe_npu GEMM, including outputs an iGPU op reads (wqkv -> attention, crf -> decode), so they do not copy
+// through their staging buffer (wqkv's rope-extended input rows still do). Not conv: its im2col and strided output
+// copy are slower in uncached memory than the staging copies they save (R67).
 static int npu_chain_level() {
     static const int level = [] {
         const char *e = std::getenv("OPENFISH_NPU_CHAIN");
@@ -298,7 +299,7 @@ static torch::Tensor npu_shared_cast(const torch::Tensor &t, torch::ScalarType d
 
 // A bf16 NPU GEMM input: x.to(kBFloat16).contiguous(), cast into NPU-visible memory with OPENFISH_NPU_CHAIN=2 (same
 // values). An input already bf16 and contiguous is used as it is (an NPU producer's output is already in that memory).
-torch::Tensor npu_gemm_in_bf16(const torch::Tensor &x) {
+static torch::Tensor npu_gemm_in_bf16(const torch::Tensor &x) {
     if (npu_chain_all() && !(x.scalar_type() == torch::kBFloat16 && x.is_contiguous())) {
         return npu_shared_cast(x, torch::kBFloat16);
     }
@@ -307,7 +308,7 @@ torch::Tensor npu_gemm_in_bf16(const torch::Tensor &x) {
 
 // An uninitialised NPU GEMM output: in NPU-visible memory when chained and an NPU op reads it (to_npu), or always with
 // OPENFISH_NPU_CHAIN=2; else ordinary iGPU memory.
-torch::Tensor npu_gemm_out_empty(at::IntArrayRef sizes, const torch::TensorOptions &opts, bool to_npu) {
+static torch::Tensor npu_gemm_out_empty(at::IntArrayRef sizes, const torch::TensorOptions &opts, bool to_npu) {
     if ((to_npu && npu_chain_enabled()) || npu_chain_all()) {
         return npu_shared_empty(sizes, opts.dtype().toScalarType(), opts.device());
     }
